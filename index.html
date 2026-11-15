@@ -139,6 +139,15 @@ main{max-width:1440px}
 .cm .acts{padding:8px 0 0}
 .bd{font-size:12px;color:var(--mut)}
 .bd.ok{color:#7fd68f}.bd.no{color:#ff8f7a}
+.tile.ok{border-color:#2f7d46;background:#12301e}.tile.ok .v{color:#7fd68f}
+.tile.no{border-color:#8a3a2e;background:#331612}.tile.no .v{color:#ff8f7a}
+.ph{padding:12px 16px}
+.phr{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
+.cm{cursor:pointer}
+.cm:hover{border-color:#3a5546}
+.cm.sel{border-color:var(--a)}
+.cm .x{padding:1px 6px;font-size:11px;margin-left:4px;background:transparent}
+.cm:focus-visible{outline:2px solid var(--a)}
 </style>
 </head>
 <body>
@@ -162,6 +171,7 @@ main{max-width:1440px}
 </div>
 </div>
 <div id="st"></div>
+<div id="ph"></div>
 <div id="out"></div>
 </div><aside class="hist" id="hist">
   <div class="hh"><h2>📅 Calendario</h2><div class="hb"><button class="mini" id="crf" title="Actualizar">🔄</button><button class="mini" id="ccfg">⚙️ Ligas</button></div></div>
@@ -374,7 +384,7 @@ function wavg(ms,f){
   ms.forEach((m,i)=>{const v=f(m);if(v!==null&&v!==undefined){const k=Math.pow(0.87,i);s+=v*k;w+=k;n++}});
   return{v:w?s/w:null,n};
 }
-const shr=(o,base,k=2)=>(o.n*o.v+k*base)/(o.n+k);
+const shr=(o,base,k=1.5)=>(o.n*o.v+k*base)/(o.n+k);
 function resumen(ms){
   const g=(f,b)=>{const o=wavg(ms,f);return o.n?shr(o,b):b};
   const c=(f,b)=>{const o=wavg(ms,f);return o.n?shr(o,b):null};
@@ -389,21 +399,99 @@ function pick(lines,fn){
   const m=ov.reduce((a,b)=>Math.abs(b[1]-.5)<Math.abs(a[1]-.5)?b:a);
   return{t:`Parejo (${m[0]})`,p:Math.max(m[1],1-m[1]),d:'p',n:m[0]};
 }
-function predecir(fa,fb,h2h,loc,share){
-  const A=resumen(fa),B=resumen(fb),n=h2h.length,H=n?resumen(h2h):null;
+/* descanso y fatiga: días desde el último partido y carga de los últimos 14 y 30 días */
+function descanso(ms,ref){
+  const t=ref.getTime(),prev=ms.filter(m=>new Date(m.fecha).getTime()<t);
+  const rest=prev[0]?Math.floor((t-new Date(prev[0].fecha).getTime())/864e5):null;
+  const cnt=d=>prev.filter(m=>t-new Date(m.fecha).getTime()<=d*864e5).length;
+  const n14=cnt(14),n30=cnt(30);
+  let f=1;
+  if(rest!==null){if(rest<=2)f-=0.06;else if(rest===3)f-=0.04;else if(rest===4)f-=0.02}
+  if(n14>=6)f-=0.03;else if(n14>=5)f-=0.02;
+  return{rest,n14,n30,f:Math.max(0.9,f)};
+}
+/* local/visitante: se mezcla el rendimiento en esa condición con el general (más peso con más partidos, hasta 6) */
+function mezclaCond(g,c){
+  if(!c||!c.n)return g;
+  const w=0.6*Math.min(c.n,6)/6,o={};
+  for(const k of Object.keys(g))o[k]=g[k]===null||c.r[k]===null?g[k]:g[k]*(1-w)+c.r[k]*w;
+  return o;
+}
+/* cuotas de ESPN (formato americano) -> probabilidades sin el margen de la casa */
+function ml(v){
+  if(v===null||v===undefined||v==='')return null;
+  const s=String(v).trim().toUpperCase();
+  const n=s==='EVEN'||s==='EV'?100:parseFloat(s.replace('+',''));
+  if(isNaN(n)||n===0)return null;
+  return n>0?100/(n+100):(-n)/(-n+100);
+}
+function parseOdds(j,aId){
+  const cp=j.header?.competitions?.[0]?.competitors||[];
+  const me=cp.find(c=>String(c.id??c.team?.id)===String(aId));
+  if(!me)return null;
+  const aHome=me.homeAway==='home';
+  const lists=[...(j.pickcenter||[]),...(j.odds||[]),...(j.header?.competitions?.[0]?.odds||[])];
+  for(const o of lists){
+    const h=ml(o.homeTeamOdds?.moneyLine??o.moneyline?.home?.close?.odds??o.moneyline?.home?.open?.odds);
+    const a=ml(o.awayTeamOdds?.moneyLine??o.moneyline?.away?.close?.odds??o.moneyline?.away?.open?.odds);
+    const d=ml(o.drawOdds?.moneyLine??o.moneyline?.draw?.close?.odds??o.moneyline?.draw?.open?.odds);
+    if(!h||!a||!d)continue;
+    const s=h+a+d;let ou=null;
+    const line=num(o.overUnder??o.total?.over?.close?.line);
+    const ov=ml(o.overOdds??o.total?.over?.close?.odds),un=ml(o.underOdds??o.total?.under?.close?.odds);
+    if(line!==null&&line%1===0.5&&ov&&un)ou={line,p:ov/(ov+un)};
+    const [pa,pb]=aHome?[h/s,a/s]:[a/s,h/s];
+    return{pa,pd:d/s,pb,ou,prov:o.provider?.name||''};
+  }
+  return null;
+}
+async function cuotas(x,A){
+  for(const s of [...new Set([x.slug,'all'].filter(Boolean))]){
+    try{
+      const r=await fetch(`${ESPN}/${s}/summary?event=${x.id}`);if(!r.ok)continue;
+      const o=parseOdds(await r.json(),A.id);
+      if(o)return o;
+    }catch(e){}
+  }
+  return null;
+}
+/* normaliza la grilla de marcadores y, si hay cuotas, la acerca a medias a las probabilidades del mercado */
+function ajustarMercado(G,sum,mkt){
+  G.forEach(g=>g[2]/=sum);
+  const res=()=>{let a=0,d=0,b=0,o=0;G.forEach(([i,j,q])=>{if(i>j)a+=q;else if(i===j)d+=q;else b+=q;if(mkt&&mkt.ou&&i+j>mkt.ou.line)o+=q});return{pa:a,pd:d,pb:b,o}};
+  const base=res();
+  if(!mkt)return base;
+  const W=mkt.w,t={pa:base.pa*(1-W)+mkt.pa*W,pd:base.pd*(1-W)+mkt.pd*W,pb:base.pb*(1-W)+mkt.pb*W};
+  const to=mkt.ou?base.o*(1-W)+mkt.ou.p*W:null;
+  for(let it=0;it<4;it++){
+    let c=res();
+    G.forEach(g=>{g[2]*=g[0]>g[1]?t.pa/c.pa:g[0]===g[1]?t.pd/c.pd:t.pb/c.pb});
+    if(to!==null){c=res();G.forEach(g=>{g[2]*=g[0]+g[1]>mkt.ou.line?to/c.o:(1-to)/(1-c.o)})}
+    const s=G.reduce((z,g)=>z+g[2],0);G.forEach(g=>g[2]/=s);
+  }
+  return base;
+}
+function predecir(fa,fb,h2h,loc,share,x={}){
+  let A=resumen(fa),B=resumen(fb);const n=h2h.length,H=n?resumen(h2h):null,mkt=x.mkt||null;
+  if(x.cond){A=mezclaCond(A,x.cond.A);B=mezclaCond(B,x.cond.B)}
   const w=0.3*Math.min(n,5)/5;
   const mx=(f,h)=>f===null?(h??null):(h===null||h===undefined||!n)?f:f*(1-w)+h*w;
   const pair=(x,y)=>x===null||y===null?null:(x+y)/2;
-  let la=mx((A.gf+B.ga)/2,H&&H.gf),lb=mx((B.gf+A.ga)/2,H&&H.ga);
+  const BASE=1.35,mul=(a,d)=>BASE*Math.pow((a/BASE)*(d/BASE),0.65);
+  let la=mx(mul(A.gf,B.ga),H&&H.gf),lb=mx(mul(B.gf,A.ga),H&&H.ga);
   if(loc==='1'){la*=1.1;lb*=0.92}else if(loc==='2'){lb*=1.1;la*=0.92}
-  la=Math.max(la,0.15);lb=Math.max(lb,0.15);
+  if(x.fat){la*=x.fat.A;lb*=x.fat.B}
+  la=Math.min(Math.max(la,0.15),3.5);lb=Math.min(Math.max(lb,0.15),3.5);
   const G=[];let sum=0;
   for(let i=0;i<=10;i++)for(let j=0;j<=10;j++){const q=pois(i,la)*pois(j,lb)*tau(i,j,la,lb,-0.08);G.push([i,j,q]);sum+=q}
+  const base=ajustarMercado(G,sum,mkt);
   let pa=0,pd=0,pb=0,bt=0;const tg=Array(21).fill(0),dm={};
-  G.forEach(g=>{g[2]/=sum;const[i,j,q]=g;
+  G.forEach(g=>{const[i,j,q]=g;
     if(i>j)pa+=q;else if(i===j)pd+=q;else pb+=q;
     if(i>0&&j>0)bt+=q;tg[i+j]+=q;dm[i-j]=(dm[i-j]||0)+q});
-  const top=[...G].sort((x,y)=>y[2]-x[2])[0];
+  const ord=[...G].sort((x,y)=>y[2]-x[2]);
+  const gana=pa>=pd&&pa>=pb?(i,j)=>i>j:pb>=pd?(i,j)=>j>i:(i,j)=>i===j;
+  const top=ord.find(g=>gana(g[0],g[1]))||ord[0];
   const cover=(h,s)=>Object.entries(dm).reduce((t,[d,q])=>s*(+d)+h>0?t+q:t,0);
   const overG=x=>tg.reduce((s,q,k)=>k>x?s+q:s,0);
   const l1a=la*share,l1b=lb*share;let ha=0,hd=0,hb=0;
@@ -413,7 +501,7 @@ function predecir(fa,fb,h2h,loc,share){
   const cA=mx(pair(A.cf,B.ca),H&&H.cf),cB=mx(pair(B.cf,A.ca),H&&H.ca);
   const kA=mx(pair(A.tf,B.ta),H&&H.tf),kB=mx(pair(B.tf,A.ta),H&&H.ta);
   const sm=(x,y)=>x===null||y===null?null:x+y;
-  return{la,lb,pa,pd,pb,btts:bt,tot:la+lb,top,cover,overG,ht,cA,cB,kA,kB,corners:sm(cA,cB),cards:sm(kA,kB),csA:pois(0,lb),csB:pois(0,la)};
+  return{base,la,lb,pa,pd,pb,btts:bt,tot:la+lb,top,cover,overG,ht,cA,cB,kA,kB,corners:sm(cA,cB),cards:sm(kA,kB),csA:pois(0,lb),csB:pois(0,la)};
 }
 
 /* ---------- vista ---------- */
@@ -456,7 +544,7 @@ function render(A,B,fa,fb,h2h,p,ctx){
   const hand={t:`${fav.n} ${hp[0]>0?'+':''}${hp[0]}`,p:hp[1]};
   const ht=p.ht,hm=Math.max(ht.a,ht.d,ht.b);
   const htV=hm===ht.d?'Empate al descanso':hm===ht.a?`${na} arriba al descanso`:`${nb} arriba al descanso`;
-  const tile=(e,l,v,pp)=>`<div class="tile"><div class="l">${e} ${l}</div><div class="v">${v}</div>${pp===undefined?'':`<span class="tag">${pc(pp)}</span>`}</div>`;
+  const tile=(e,l,v,pp)=>`<div class="tile" data-k="${({'Resultado':'res','Marcador':'mar','Ambos anotan':'btts','Goles':'gol','Córners':'cor','Tarjetas':'tar','Hándicap':'han','Descanso':'ht'})[l]||''}"><div class="l">${e} ${l}</div><div class="v">${v}</div>${pp===undefined?'':`<span class="tag">${pc(pp)}</span>`}</div>`;
   const ts=p.top;
   const picks=[
     {k:'res',e:'🏆',l:'Resultado',v:resV,s:resS},
@@ -471,11 +559,38 @@ function render(A,B,fa,fb,h2h,p,ctx){
   const hc=(f,s)=>[-1.5,-0.5,0.5,1.5].map(h=>chipL((h>0?'+':'')+h,p.cover(h,s))).join('');
   const rv=ms=>f1(avg(ms.map(m=>RAT.get(m.opId)?.ppg)));
   const bb=ms=>ms.filter(m=>m.gf>0&&m.ga>0).length+' de '+ms.length;
+  const dd=(d,nm,id)=>`<tr><td>${logo(id,16)} ${esc(nm)}</td><td>${d.rest===null?'–':d.rest+' d'}</td><td>${d.n14}</td><td>${d.n30}</td><td>${d.f<1?'−'+Math.round((1-d.f)*100)+'%':'—'}</td></tr>`;
+  const cj=ms=>`${prm(ms,m=>m.gf)} / ${prm(ms,m=>m.ga)}`;
+  const cc=ms=>`${prm(ms,m=>m.cf)} / ${prm(ms,m=>m.ca)}`;
+  const ck=ms=>`${prm(ms,m=>m.tf)} / ${prm(ms,m=>m.ta)}`;
+  const lv=ctx.loc==='0'?'<p class="note">Sin localía definida: se usó el promedio general. Elegí quién es local para activarlo.</p>':`<div class="scroll"><table>
+      <tr><th></th><th>${logo(A.id,18)} ${esc(na)}</th><th>${logo(B.id,18)} ${esc(nb)}</th></tr>
+      <tr><td>Condición</td><td>${ctx.loc==='1'?'🏠 local':'✈️ visitante'}</td><td>${ctx.loc==='2'?'🏠 local':'✈️ visitante'}</td></tr>
+      <tr><td>Partidos usados</td><td>${ctx.ca.length}</td><td>${ctx.cb.length}</td></tr>
+      <tr><td>⚽ Goles +/−</td><td>${cj(ctx.ca)}</td><td>${cj(ctx.cb)}</td></tr>
+      <tr><td>🚩 Córners +/−</td><td>${cc(ctx.ca)}</td><td>${cc(ctx.cb)}</td></tr>
+      <tr><td>🟨 Tarjetas +/−</td><td>${ck(ctx.ca)}</td><td>${ck(ctx.cb)}</td></tr>
+    </table></div><p class="note">Se mezcla con el promedio general: pesa más cuantos más partidos haya (máx. 6).</p>`;
+  const mk=ctx.mkt,bs=p.base;
+  const cu=!mk?'<p class="note">ESPN no publicó cuotas para este partido (o ya empezó): se usó solo el modelo.</p>':`<div class="scroll"><table>
+      <tr><th></th><th>Modelo</th><th>Mercado</th><th>Final</th></tr>
+      <tr><td>${esc(na)}</td><td>${pc(bs.pa)}</td><td>${pc(mk.pa)}</td><td><b>${pc(p.pa)}</b></td></tr>
+      <tr><td>Empate</td><td>${pc(bs.pd)}</td><td>${pc(mk.pd)}</td><td><b>${pc(p.pd)}</b></td></tr>
+      <tr><td>${esc(nb)}</td><td>${pc(bs.pb)}</td><td>${pc(mk.pb)}</td><td><b>${pc(p.pb)}</b></td></tr>
+      ${mk.ou?`<tr><td>Más de ${mk.ou.line}</td><td>${pc(bs.o)}</td><td>${pc(mk.ou.p)}</td><td><b>${pc(p.overG(mk.ou.line))}</b></td></tr>`:''}
+    </table></div><p class="note">💰 ${esc(mk.prov||'Mercado')}, sin el margen de la casa. Final = mitad modelo, mitad mercado.</p>`;
+  const extra=`
+    <div class="card"><h2>😴 Descanso y fatiga</h2><div class="scroll"><table>
+      <tr><th>Equipo</th><th>Descanso</th><th>14 d</th><th>30 d</th><th>Ajuste</th></tr>${dd(ctx.dA,na,A.id)}${dd(ctx.dB,nb,B.id)}
+    </table></div><p class="note">Descanso: días desde su último partido. 14 d y 30 d: partidos jugados en esos días. Ajuste: cuánto bajaron sus goles esperados por cansancio.</p></div>
+    <div class="card"><h2>🏠✈️ Local / Visitante</h2>${lv}</div>
+    <div class="card"><h2>💰 Cuotas</h2>${cu}</div>`;
+
   $('out').innerHTML=`
   <div class="card">
     <div class="banner">
       <div class="t">${logo(A.id,52)}<span>${esc(na)}</span><span class="form">${forma(fa)}</span></div>
-      <div class="c"><div class="vs">vs</div><div class="conf">📈 Confianza ${cf}</div></div>
+      <div class="c"><div class="vs">vs</div><div class="conf">📈 Confianza ${cf}${ctx.mkt?' · 💰 con cuotas':''}</div></div>
       <div class="t">${logo(B.id,52)}<span>${esc(nb)}</span><span class="form">${forma(fb)}</span></div>
     </div>
     <div class="bar" role="img" aria-label="Probabilidades">
@@ -516,7 +631,7 @@ function render(A,B,fa,fb,h2h,p,ctx){
       <tr><td>🤝 Ambos anotaron</td><td>${bb(fa)}</td><td>${bb(fb)}</td></tr>
       <tr><td>💪 Pts/partido</td><td>${f1(pts(fa))}</td><td>${f1(pts(fb))}</td></tr>
       <tr><td>🧗 Nivel rivales</td><td>${rv(fa)}</td><td>${rv(fb)}</td></tr>
-    </table></div><p class="note">Nivel rivales: pts/partido de los rivales enfrentados (más alto = más duros).</p></div>
+    </table></div><p class="note">Nivel rivales: pts/partido de los rivales enfrentados (más alto = más duros).</p></div>${extra}
   </div>
   <div class="cards">${caja('🔥 '+esc(na),fa)}${caja('🔥 '+esc(nb),fb)}${caja('⚔️ Cruces entre ambos',h2h)}</div>
   ${sinStats?'<p class="note">ℹ️ No se encontraron córners ni tarjetas para estos partidos (la fuente no los tiene para esas competiciones).</p>':''}
@@ -530,22 +645,33 @@ async function analizar(){
   const A=S.a.sel,B=S.b.sel;
   if(!A||!B)return;
   if(A.id===B.id){status('Elegí dos equipos distintos.',true);return}
-  $('go').disabled=true;$('out').innerHTML='';
+  $('go').disabled=true;$('out').innerHTML='';if(!CUR_EV)$('ph').innerHTML='';
   try{
     const N=+$('n').value;
     status('⏳ Buscando partidos…');
-    const [ma,mb,fix]=await Promise.all([schedule(A.id),schedule(B.id),fixture(A.id,B.id)]);
+    const [ma0,mb0,fix]=await Promise.all([schedule(A.id),schedule(B.id),fixture(A.id,B.id)]);
+    const corte=CUR_EV&&CUR_EV.fecha?new Date(CUR_EV.fecha).getTime():null;
+    const previos=l=>corte?l.filter(m=>new Date(m.fecha).getTime()<corte):l;
+    const ma=previos(ma0),mb=previos(mb0);
     if(!ma.length||!mb.length)throw new Error('no encontré partidos jugados de '+esName(!ma.length?A.name:B.name));
     const fa=ma.slice(0,N),fb=mb.slice(0,N);
+    const loc=$('loc').value;
+    const ref=CUR_EV&&CUR_EV.fecha?new Date(CUR_EV.fecha):fix&&fix.fecha?new Date(fix.fecha):new Date();
+    const ca=loc==='0'?[]:ma.filter(m=>m.local===(loc==='1')).slice(0,6);
+    const cb=loc==='0'?[]:mb.filter(m=>m.local===(loc==='2')).slice(0,6);
+    const evx=CUR_EV?{id:CUR_EV.id,slug:CUR_EV.slug}:(fix&&fix.id?{id:fix.id,slug:fix.slug}:null);
+    const oddsP=evx&&(!CUR_EV||CUR_EV.estado==='pre')?cuotas(evx,A):Promise.resolve(null);
     const h2h=ma.filter(m=>m.opId===String(B.id)).slice(0,5);
     status('⏳ Analizando rivales, córners y tarjetas…');
-    const ids=[...new Set([...fa,...fb,...h2h].map(m=>m.opId))];
-    await Promise.all([...fa.map(m=>stats(m,A.id)),...fb.map(m=>stats(m,B.id)),...h2h.map(m=>stats(m,A.id)),...ids.map(i=>rating(i).catch(()=>null))]);
-    [fa,fb,h2h].forEach(ajustar);
+    const ids=[...new Set([...fa,...fb,...h2h,...ca,...cb].map(m=>m.opId))];
+    const [mkt]=await Promise.all([oddsP,...fa.map(m=>stats(m,A.id)),...fb.map(m=>stats(m,B.id)),...h2h.map(m=>stats(m,A.id)),...ca.map(m=>stats(m,A.id)),...cb.map(m=>stats(m,B.id)),...ids.map(i=>rating(i).catch(()=>null))]);
+    [fa,fb,h2h,ca,cb].forEach(ajustar);
     const hm=[...fa,...fb].filter(m=>m.h1f!==null);
     const share=(hm.reduce((s,m)=>s+m.h1f+m.h1a,0)+0.45*8)/(hm.reduce((s,m)=>s+m.gf+m.ga,0)+8);
-    const pk=render(A,B,fa,fb,h2h,predecir(fa,fb,h2h,$('loc').value,share),{htReal:hm.length>=4});
-    guardar(A,B,pk,fix);
+    const dA=descanso(ma,ref),dB=descanso(mb,ref);
+    const cond=loc==='0'?null:{A:{n:ca.length,r:resumen(ca)},B:{n:cb.length,r:resumen(cb)}};
+    const pk=render(A,B,fa,fb,h2h,predecir(fa,fb,h2h,loc,share,{cond,fat:{A:dA.f,B:dB.f},mkt:mkt?{...mkt,w:0.5}:null}),{htReal:hm.length>=4,dA,dB,ca,cb,loc,mkt});
+    guardar(A,B,pk,fix,$('out').innerHTML);
     status('');
   }catch(e){
     status('⚠️ No se pudo analizar: '+e.message+'. Revisá la conexión o probá con otro equipo.',true);
@@ -572,7 +698,7 @@ $('n').addEventListener('change',analizar);
 /* ---------- historial de pronósticos ---------- */
 const HK='pf_hist_v1';
 const hload=()=>{try{return JSON.parse(localStorage.getItem(HK))||[]}catch(e){return[]}};
-const hsave=a=>{try{localStorage.setItem(HK,JSON.stringify(a.slice(0,300)))}catch(e){}};
+const hsave=a=>{a=a.slice(0,200);for(let i=0;i<4;i++){try{localStorage.setItem(HK,JSON.stringify(a));return}catch(e){let c=0;for(let j=a.length-1;j>=0&&c<Math.ceil(a.length/3);j--)if(a[j].snap){delete a[j].snap;c++}}}};
 const ymd=d=>d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');
 const hoy=()=>ymd(new Date());
 const DIAS45=45*864e5;
@@ -581,15 +707,18 @@ async function fixture(aId,bId){
     const j=await jget(`${ESPN}/all/teams/${aId}/schedule?fixture=true`);
     for(const ev of (j.events||[])){
       const cs=ev.competitions?.[0]?.competitors||[];
-      if(cs.some(c=>String(c.id??c.team?.id)===String(bId)))return{fecha:ev.date};
+      if(cs.some(c=>String(c.id??c.team?.id)===String(bId)))return{fecha:ev.date,id:String(ev.id),slug:ev.league?.slug||ev.leagueSlug||''};
     }
   }catch(e){}
   return null;
 }
-function guardar(A,B,picks,fix){
-  const h=hload(),id=`${A.id}-${B.id}-${hoy()}`;
+function guardar(A,B,picks,fix,snap){
+  if(CUR_EV&&CUR_EV.estado&&CUR_EV.estado!=='pre')return;
+  const h=hload(),old=CUR_EV&&h.find(x=>x.ev&&x.ev.id===CUR_EV.id);
+  if(old&&old.fin)return;
+  const id=old?old.id:`${A.id}-${B.id}-${hoy()}`;
   if(h.some(e=>e.id===id&&e.fin))return;
-  hsave([{id,day:hoy(),ts:Date.now(),A:{id:A.id,name:A.name},B:{id:B.id,name:B.name},picks,fecha:CUR_EV?.fecha||fix?.fecha||null,ev:CUR_EV?{id:CUR_EV.id,slug:CUR_EV.slug}:null,fin:null,chk:0},...h.filter(e=>e.id!==id)]);
+  hsave([{id,day:old?old.day:hoy(),ts:Date.now(),A:{id:A.id,name:A.name},B:{id:B.id,name:B.name},picks,snap,fecha:CUR_EV?.fecha||fix?.fecha||null,ev:CUR_EV?{id:CUR_EV.id,slug:CUR_EV.slug}:null,fin:null,chk:0},...h.filter(e=>e.id!==id)]);
   drawHist();
 }
 function evalPick(q,f){
@@ -717,31 +846,35 @@ function entDe(m,h){
   return h.find(e=>e.ev&&e.ev.id===m.id)||h.find(e=>!e.ev&&e.fecha&&Math.abs(new Date(e.fecha)-new Date(m.fecha))<864e5&&
     ((e.A.id===m.h.id&&e.B.id===m.a.id)||(e.A.id===m.a.id&&e.B.id===m.h.id)));
 }
+const evBadge=e=>{
+  if(!e)return '';
+  if(!e.fin)return '<span class="bd">🔮 ⏳</span>';
+  const ev=e.picks.map(q=>evalPick(q,e.fin)),g=ev.filter(x=>x===true).length,t=ev.filter(x=>x!==null).length;
+  return `<span class="bd ${t&&g/t>=0.5?'ok':'no'}">🔮 ✅ ${g}/${t}</span>`;
+};
+const rowEq=(a,b,mid)=>`<div class="tm"><div class="t">${logo(a.id,24)}<span>${esc(esName(a.name))}</span></div><div class="sc">${mid}</div><div class="t"><span>${esc(esName(b.name))}</span>${logo(b.id,24)}</div></div>`;
+const hh=d=>new Date(d).toLocaleTimeString('es-AR',{hour:'2-digit',minute:'2-digit',hour12:false});
 function tilesHtml(e){
   const ev=e.fin?e.picks.map(q=>evalPick(q,e.fin)):[];
-  const g=ev.filter(x=>x===true).length,t=ev.filter(x=>x!==null).length;
   const tiles=e.picks.map((q,i)=>{const r=e.fin?ev[i]:null;
     return `<div class="pt ${r===true?'ok':r===false?'no':''}"><div class="l">${q.e} ${esc(q.l)}</div><div class="v">${esc(q.v)}</div></div>`}).join('');
-  const bd=e.fin?`<span class="bd ${t&&g/t>=0.5?'ok':'no'}">🔮 ✅ ${g}/${t}</span>`:'<span class="bd">🔮 ⏳ pendiente</span>';
-  return{bd,html:`<div class="pk8">${tiles}</div><div class="acts"><button class="mini" data-act="re" data-eid="${esc(e.id)}">↻ Analizar de nuevo</button><button class="mini" data-act="del" data-eid="${esc(e.id)}" title="Borrar pronóstico">🗑</button></div>`};
+  return `<div class="pk8">${tiles}</div><div class="acts"><button class="mini" data-go="${esc(e.id)}">➡️ Ir al perfil</button><button class="mini" data-del="${esc(e.id)}" title="Borrar pronóstico">🗑</button></div>`;
 }
-const rowEq=(a,b,mid)=>`<div class="tm"><div class="t">${logo(a.id,24)}<span>${esc(esName(a.name))}</span></div><div class="sc">${mid}</div><div class="t"><span>${esc(esName(b.name))}</span>${logo(b.id,24)}</div></div>`;
 function cardCal(m,e,op){
-  const hora=new Date(m.fecha).toLocaleTimeString('es-AR',{hour:'2-digit',minute:'2-digit',hour12:false});
-  const est=m.fin?'🏁 Final':m.estado==='in'?'🔴 '+esc(m.reloj||m.detalle||'En vivo'):'🕒 '+hora;
+  const est=m.fin?'🏁 Final':m.estado==='in'?'🔴 '+esc(m.reloj||m.detalle||'En vivo'):'🕒 '+hh(m.fecha);
   const mid=m.estado==='pre'?'vs':`${m.h.sc??0} - ${m.a.sc??0}`;
-  let bd='',body='';
-  if(e){const x=tilesHtml(e);bd=x.bd;body=x.html}
+  let body;
+  if(e)body=tilesHtml(e);
   else if(m.estado==='pre')body=`<button class="mini act" data-cal="${esc(m.id)}">🔮 Analizar este partido</button>`;
   else body='<p class="note">Sin pronóstico guardado para este partido.</p>';
   const k='m'+m.id;
-  return `<details class="cm" data-k="${esc(k)}"${op.has(k)?' open':''}><summary><div class="top"><span>${est}</span>${bd}</div>${rowEq(m.h,m.a,mid)}</summary><div class="body">${body}</div></details>`;
+  return `<details class="cm${CUR_EV&&CUR_EV.id===m.id?' sel':''}" data-k="${esc(k)}"${op.has(k)?' open':''}><summary><div class="top"><span>${est}</span>${evBadge(e)}</div>${rowEq(m.h,m.a,mid)}</summary><div class="body">${body}</div></details>`;
 }
 function cardEnt(e,op){
-  const x=tilesHtml(e),k='e'+e.id;
   const mid=e.fin?`${e.fin.gf} - ${e.fin.ga}`:'vs';
-  const top=e.fin?'🏁 Final':'⏳ '+(e.fecha?new Date(e.fecha).toLocaleTimeString('es-AR',{hour:'2-digit',minute:'2-digit',hour12:false}):'Pendiente');
-  return `<details class="cm" data-k="${esc(k)}"${op.has(k)?' open':''}><summary><div class="top"><span>${top}</span>${x.bd}</div>${rowEq(e.A,e.B,mid)}</summary><div class="body">${x.html}</div></details>`;
+  const top=e.fin?'🏁 Final':'⏳ '+(e.fecha?hh(e.fecha):'Pendiente');
+  const k='e'+e.id;
+  return `<details class="cm${CUR_EV&&e.ev&&CUR_EV.id===e.ev.id?' sel':''}" data-k="${esc(k)}"${op.has(k)?' open':''}><summary><div class="top"><span>${top}</span>${evBadge(e)}</div>${rowEq(e.A,e.B,mid)}</summary><div class="body">${tilesHtml(e)}</div></details>`;
 }
 function renderCal(){
   const h=hload(),op=new Set([...$('cal').querySelectorAll('details[open]')].map(d=>d.dataset.k));
@@ -755,6 +888,58 @@ function renderCal(){
   $('cal').innerHTML=html||'<p class="note">Sin partidos este día en las ligas elegidas.</p>';
   $('cst').textContent=(n?`${n} partido${n>1?'s':''} en ${CALDATA.length} liga${CALDATA.length>1?'s':''} · ${dl(calDay)}`:dl(calDay))+(CALERR.length?` · ⚠️ sin respuesta de ESPN: ${CALERR.join(', ')}`:'');
 }
+/* ---------- perfil del partido (se abre al tocar un partido del calendario) ---------- */
+function perfilHead(m,e){
+  const hora=new Date(m.fecha).toLocaleString('es-AR',{weekday:'short',day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'});
+  const est=m.fin?`🏁 Final ${m.h.sc??0} - ${m.a.sc??0}`:m.estado==='in'?`🔴 En juego ${m.h.sc??0} - ${m.a.sc??0}`:'🕒 '+hora;
+  const nota=e?(e.fin?'':'🔮 Pronóstico guardado · ⏳ pendiente'):m.estado!=='pre'?'🕰️ Análisis con los datos previos al partido; no cuenta en tus aciertos':'';
+  return `<div class="card ph"><div class="phr"><b>${logo(m.h.id,22)} ${esc(esName(m.h.name))} vs ${esc(esName(m.a.name))} ${logo(m.a.id,22)}</b>${evBadge(e)}</div><div class="note">${esc(m.liga||'')} · ${est}${nota?' · '+nota:''}</div></div>`;
+}
+function perfilHeadEnt(e){
+  const est=e.fin?`🏁 Final ${e.fin.gf} - ${e.fin.ga}`:e.fecha?'🕒 '+new Date(e.fecha).toLocaleString('es-AR',{weekday:'short',day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'}):'⏳ Pendiente';
+  return `<div class="card ph"><div class="phr"><b>${logo(e.A.id,22)} ${esc(esName(e.A.name))} vs ${esc(esName(e.B.name))} ${logo(e.B.id,22)}</b>${evBadge(e)}</div><div class="note">${est}</div></div>`;
+}
+function vistaPicks(e){
+  const tiles=e.picks.map(q=>`<div class="tile" data-k="${esc(q.k)}"><div class="l">${q.e} ${esc(q.l)}</div><div class="v">${esc(q.v)}</div></div>`).join('');
+  return `<div class="card"><h2>🔮 Pronóstico</h2><div class="tiles">${tiles}</div></div><p class="note">ℹ️ De este partido solo se guardó el pronóstico (se hizo antes de que se guardaran los perfiles completos). Los pronósticos nuevos sí guardan todo el perfil.</p>`;
+}
+/* pinta en verde lo que acertó y en rojo lo que falló dentro del perfil */
+function colorear(e){
+  if(!e||!e.fin||typeof document.querySelector!=='function')return;
+  e.picks.forEach(q=>{
+    const r=evalPick(q,e.fin),t=document.querySelector(`#out .tile[data-k="${q.k}"]`);
+    if(t&&r!==null)t.classList.add(r?'ok':'no');
+  });
+}
+function mostrar(e,head){
+  $('ph').innerHTML=head;
+  status('');
+  if(e.snap)$('out').innerHTML=e.snap;
+  else $('out').innerHTML=vistaPicks(e);
+  colorear(e);
+}
+async function abrirPerfil(m){
+  if($('go').disabled)return;
+  const h=hload(),e=entDe(m,h);
+  window.scrollTo({top:0,behavior:'smooth'});
+  let A={id:m.h.id,name:m.h.name},B={id:m.a.id,name:m.a.name};
+  if(e){A=e.A;B=e.B}
+  CUR_EV={id:m.id,slug:m.slug,fecha:m.fecha,estado:m.estado};
+  S.a.sel=A;S.b.sel=B;$('qa').value=esName(A.name);$('qb').value=esName(B.name);
+  $('loc').value=m.neu?'0':(A.id===m.h.id?'1':'2');
+  showSel('a');showSel('b');renderCal();
+  if(e){mostrar(e,perfilHead(m,e));return}
+  $('ph').innerHTML=perfilHead(m,e);
+  await analizar();
+}
+function abrirPerfilEnt(e){
+  if($('go').disabled)return;
+  window.scrollTo({top:0,behavior:'smooth'});
+  CUR_EV=e.ev?{id:e.ev.id,slug:e.ev.slug,fecha:e.fecha,estado:e.fecha&&new Date(e.fecha)<Date.now()?'in':'pre'}:null;
+  S.a.sel=e.A;S.b.sel=e.B;$('qa').value=esName(e.A.name);$('qb').value=esName(e.B.name);
+  showSel('a');showSel('b');renderCal();
+  mostrar(e,perfilHeadEnt(e));
+}
 async function loadCal(){
   const req=++calReq,sel=ligasSel(),gs=LIGAS_CAL.filter(g=>sel.has(g.id));
   $('cd').value=calDay;
@@ -767,7 +952,7 @@ async function loadCal(){
       const {out,fails}=await dia(calDay,g.s);
       if(act.length&&fails.length===act.length)errs.push(g.n);
       const seen=new Set(),ms=out.filter(m=>!seen.has(m.id)&&seen.add(m.id));
-      return{g,ms:ms.sort((a,b)=>new Date(a.fecha)-new Date(b.fecha))};
+      return{g,ms:ms.map(m=>({...m,liga:g.n})).sort((a,b)=>new Date(a.fecha)-new Date(b.fecha))};
     }));
     if(req!==calReq)return;
     CALDATA=res.filter(r=>r.ms.length);CALERR=errs;
@@ -798,22 +983,11 @@ $('cfg').addEventListener('click',e=>{
 });
 $('cal').addEventListener('click',ev=>{
   const b=ev.target.closest('button');if(!b)return;
-  if(b.dataset.cal){
-    const m=calFind(b.dataset.cal);if(!m)return;
-    CUR_EV={id:m.id,slug:m.slug,fecha:m.fecha};
-    S.a.sel={id:m.h.id,name:m.h.name};S.b.sel={id:m.a.id,name:m.a.name};
-    $('qa').value=esName(m.h.name);$('qb').value=esName(m.a.name);
-    $('loc').value=m.neu?'0':'1';
-    showSel('a');showSel('b');window.scrollTo({top:0,behavior:'smooth'});analizar();return;
-  }
-  const id=b.dataset.eid;if(!id)return;
-  const h=hload(),e=h.find(x=>x.id===id);if(!e)return;
-  if(b.dataset.act==='del'){hsave(h.filter(x=>x.id!==id));renderCal()}
-  else{
-    CUR_EV=e.ev?{id:e.ev.id,slug:e.ev.slug,fecha:e.fecha}:null;
-    S.a.sel=e.A;S.b.sel=e.B;$('qa').value=esName(e.A.name);$('qb').value=esName(e.B.name);
-    showSel('a');showSel('b');window.scrollTo({top:0,behavior:'smooth'});analizar();
-  }
+  if(b.dataset.cal){const m=calFind(b.dataset.cal);if(m)abrirPerfil(m);return}
+  const id=b.dataset.del||b.dataset.go;if(!id)return;
+  const h=hload(),e=h.find(x=>x.id===id);
+  if(b.dataset.del){hsave(h.filter(x=>x.id!==id));renderCal();return}
+  if(e){const m=e.ev&&calFind(e.ev.id);m?abrirPerfil(m):abrirPerfilEnt(e)}
 });
 $('cd').value=calDay;loadCal();checkPend(false);
 </script>
